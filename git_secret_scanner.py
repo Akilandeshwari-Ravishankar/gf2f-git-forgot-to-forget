@@ -4,7 +4,9 @@ Scan a local Git repository for recoverable secrets across reachable,
 reflog-referenced, and unreachable (dangling) Git objects.
 
 Supports:
-- Named detectors for AWS access key IDs, GitHub tokens, and private keys
+- Named detectors for AWS keys, GitHub, Slack, Hugging Face, OpenAI and Azure
+  credentials, and private keys
+- Secrets are redacted in the output by default (--reveal to print them)
 - Optional JSON-defined custom regex rules (--rules)
 - Optional Shannon entropy detection for generic high-randomness tokens (--entropy)
 
@@ -12,6 +14,7 @@ Outputs machine-parsable JSON to stdout.
 """
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -28,10 +31,26 @@ DEFAULT_PATTERNS: dict[str, re.Pattern[str]] = {
         r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,255}|github_pat_[A-Za-z0-9_]{22}_[A-Za-z0-9_]{59})\b"
     ),
     "private_key": re.compile(r"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"),
+    # AWS secret keys are 40 base64 chars: only trusted next to an AWS-style name
+    "aws_secret_access_key": re.compile(
+        r"(?i)aws_?secret_?(?:access_?)?key[\"'\s:=]+(?P<secret>[A-Za-z0-9/+=]{40})\b"
+    ),
+    "slack_token": re.compile(r"\b(?:xox[abposr]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,})"),
+    "huggingface_token": re.compile(r"\bhf_[A-Za-z0-9]{34}\b"),
+    # sk-proj- / sk-svcacct- / sk-admin- (current) and legacy sk-<48 chars>
+    "openai_api_key": re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}"),
+    # Entra ID client secret: 3 chars + digit + "Q~" + 31-34 chars
+    "azure_entra_client_secret": re.compile(
+        r"(?<![A-Za-z0-9_~.-])(?P<secret>[A-Za-z0-9_~.-]{3}\dQ~[A-Za-z0-9_~.-]{31,34})(?![A-Za-z0-9_~.-])"
+    ),
+    "azure_storage_account_key": re.compile(
+        r"(?i)AccountKey\s*=\s*(?P<secret>[A-Za-z0-9+/]{86}==)"
+    ),
 }
 
-# Candidate token extractor for Shannon entropy analysis
-ENTROPY_CANDIDATE_RE = re.compile(r"[A-Za-z0-9+/=_-]{20,120}")
+# Candidate token extractor for Shannon entropy analysis.
+# Upper bound is generous so long keys (e.g. OpenAI project keys) are never split in two.
+ENTROPY_CANDIDATE_RE = re.compile(r"[A-Za-z0-9+/=_-]{20,512}")
 
 # Common assignment/credential keywords that boost confidence for generic entropy hits
 # CREDENTIAL_CONTEXT_RE = re.compile(
@@ -46,6 +65,40 @@ CREDENTIAL_CONTEXT_RE = re.compile(
 PLACEHOLDER_RE = re.compile(
     r"(?i)(?:example|sample|dummy|fake|test|changeme|placeholder|redacted|xxx+|12345|abcdef)"
 )
+
+
+def fingerprint(value: str) -> str:
+    """Short SHA-256 prefix: lets you dedupe/compare secrets without printing them."""
+    return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _mask(value: str) -> str:
+    if len(value) <= 12:
+        return "*" * len(value)
+    return f"{value[:4]}...{value[-2:]}"
+
+
+def redact(value: str) -> str:
+    """Show only the first 4 and last 2 characters plus the length.
+
+    For 'NAME=value' candidates the name stays readable and only the value is masked.
+    PEM headers contain no secret material and are returned unchanged.
+    """
+    if value.startswith("-----BEGIN"):
+        return value
+    if "=" in value:
+        name, _, rest = value.partition("=")
+        if rest:
+            return f"{name}={_mask(rest)} ({len(rest)} chars)"
+    return f"{_mask(value)} ({len(value)} chars)"
+
+
+def _match_fields(value: str, reveal: bool) -> dict[str, str]:
+    """Output fields for a matched secret: redacted by default, plus a stable fingerprint."""
+    return {
+        "match": value if reveal else redact(value),
+        "fingerprint": fingerprint(value),
+    }
 
 
 def shannon_entropy(value: str) -> float:
@@ -258,10 +311,13 @@ def find_line_matches(
         for m in pattern.finditer(line):
             start, end = m.span()
             matched_spans.append((start, end))
+            # Patterns with a named group "secret" report only the secret itself,
+            # not the surrounding variable name.
+            value = m.group("secret") if "secret" in pattern.groupindex else m.group(0)
             matches.append(
                 {
                     "type": secret_type,
-                    "match": m.group(0),
+                    "match": value,
                     "detector": "regex",
                     "entropy": None,
                     "start": start,
@@ -309,8 +365,12 @@ def scan_repository(
     enable_entropy: bool = False,
     entropy_threshold: float = 4.5,
     require_context_for_entropy: bool = True,
+    reveal: bool = False,
 ) -> list[dict[str, Any]]:
-    """Scan all reachable and unreachable Git objects and return findings."""
+    """Scan all reachable and unreachable Git objects and return findings.
+
+    Secrets are redacted in the output unless reveal=True.
+    """
     unreachable_commits, unreachable_blobs = get_fsck_unreachable(repo_path)
     commit_shas = get_all_commit_hashes(repo_path, unreachable_commits)
     blob_to_commits = map_blobs_to_commits(repo_path, commit_shas)
@@ -343,7 +403,7 @@ def scan_repository(
                                 "type": hit["type"],
                                 "detector": hit["detector"],
                                 "entropy": hit["entropy"],
-                                "match": hit["match"],
+                                **_match_fields(hit["match"], reveal),
                                 "location": {
                                     "blob": blob_sha,
                                     "commit": loc["commit"],
@@ -360,7 +420,7 @@ def scan_repository(
                             "type": hit["type"],
                             "detector": hit["detector"],
                             "entropy": hit["entropy"],
-                            "match": hit["match"],
+                            **_match_fields(hit["match"], reveal),
                             "location": {
                                 "blob": blob_sha,
                                 "commit": None,
@@ -402,6 +462,11 @@ def main() -> int:
         action="store_true",
         help="Flag high-entropy strings even without credential keywords on the line",
     )
+    parser.add_argument(
+        "--reveal",
+        action="store_true",
+        help="Print full secret values (default: redacted). Use only on fake or your own secrets.",
+    )
     args = parser.parse_args()
 
     repo_path = Path(args.repo_path).resolve()
@@ -421,6 +486,7 @@ def main() -> int:
             enable_entropy=args.entropy,
             entropy_threshold=args.entropy_threshold,
             require_context_for_entropy=not args.no_context_filter,
+            reveal=args.reveal,
         )
     except (RuntimeError, ValueError, json.JSONDecodeError, OSError) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
